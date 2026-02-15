@@ -91,20 +91,17 @@ impl AlloyBlockchainRepository {
         }
     }
 
-    /// Fetch timestamps with minimal sampling for performance
+    /// Fetch timestamps with optimized sampling for performance
     async fn fetch_timestamps_minimal(
         &self,
         provider: &Arc<RootProvider<Http<Client>>>,
         start_block: u64,
         end_block: u64,
     ) -> Result<BlockTimestamps, DomainError> {
-        // Sample 6 blocks across the range for interpolation
+        // Use fewer samples for better performance - just 3 points for interpolation
         let sample_blocks = [
             start_block,
-            start_block + (end_block - start_block) / 5,
-            start_block + 2 * (end_block - start_block) / 5,
-            start_block + 3 * (end_block - start_block) / 5,
-            start_block + 4 * (end_block - start_block) / 5,
+            start_block + (end_block - start_block) / 2,
             end_block,
         ];
 
@@ -145,7 +142,7 @@ impl AlloyBlockchainRepository {
         Ok(all_timestamps)
     }
 
-    /// Fetch a single chunk of logs
+    /// Fetch a single chunk of logs with adaptive retry
     async fn try_fetch_chunk(
         provider: &Arc<RootProvider<Http<Client>>>,
         token_address: Address,
@@ -158,12 +155,36 @@ impl AlloyBlockchainRepository {
             .from_block(from)
             .to_block(to);
 
-        provider
-            .get_logs(&filter)
-            .await
-            .map_err(|e| DomainError::UnsupportedChain {
-                chain: format!("Failed to fetch logs from {from} to {to}: {e}"),
-            })
+        let result = provider.get_logs(&filter).await;
+
+        match &result {
+            Ok(logs) => {
+                tracing::debug!(
+                    "Successfully fetched {} logs from {} to {}",
+                    logs.len(),
+                    from,
+                    to
+                );
+            }
+            Err(e) => {
+                // If we hit the 10k limit, try with smaller chunks
+                if e.to_string().contains("more than 10000 results") {
+                    tracing::warn!(
+                        "Hit 10k limit for chunk {} to {}, splitting further",
+                        from,
+                        to
+                    );
+                    return Err(DomainError::UnsupportedChain {
+                        chain: format!("Chunk too large: {from} to {to}"),
+                    });
+                }
+                tracing::error!("Failed to fetch logs from {} to {}: {}", from, to, e);
+            }
+        }
+
+        result.map_err(|e| DomainError::UnsupportedChain {
+            chain: format!("Failed to fetch logs from {from} to {to}: {e}"),
+        })
     }
 }
 
@@ -257,8 +278,12 @@ impl BlockchainRepository for AlloyBlockchainRepository {
             chain: format!("Failed to fetch timestamps: {e}"),
         })?;
 
+        self.logger
+            .info(&format!("Fetched {} logs for processing", logs.len()));
+
         // Convert logs to transfer events
         let mut events = Vec::with_capacity(logs.len());
+        let mut decode_failures = 0;
         for log in logs {
             if let Ok(decoded_log) = log.log_decode::<Transfer>() {
                 let transfer_data = decoded_log.inner.data;
@@ -293,6 +318,15 @@ impl BlockchainRepository for AlloyBlockchainRepository {
                 )?;
 
                 events.push(event);
+            } else {
+                decode_failures += 1;
+                if decode_failures <= 5 {
+                    self.logger.warn(&format!(
+                        "Failed to decode log: topics={:?}, data={:?}",
+                        log.topics(),
+                        log.data()
+                    ));
+                }
             }
         }
 
@@ -326,7 +360,7 @@ impl BlockchainRepository for AlloyBlockchainRepository {
 }
 
 impl AlloyBlockchainRepository {
-    /// Static version of fetch_logs_streaming for async tasks
+    /// Static version of fetch_logs_streaming with adaptive chunk sizing for async tasks
     async fn fetch_logs_streaming_static(
         provider: Arc<RootProvider<Http<Client>>>,
         token_address: Address,
@@ -338,19 +372,24 @@ impl AlloyBlockchainRepository {
     ) -> Result<Vec<Log>, DomainError> {
         let (log_tx, mut log_rx) = mpsc::channel::<Vec<Log>>(100);
 
-        // Create chunks for processing
-        let chunks: Vec<(u64, u64)> = (start_block..=end_block)
-            .step_by(chunk_size as usize)
-            .map(|from| (from, std::cmp::min(from + chunk_size - 1, end_block)))
-            .collect();
+        // Start with larger chunks, adapt based on results
+        let mut chunks: Vec<(u64, u64)> = Vec::new();
+        let mut current = start_block;
+
+        while current <= end_block {
+            let to = std::cmp::min(current + chunk_size - 1, end_block);
+            chunks.push((current, to));
+            current = to + 1;
+        }
 
         logger.debug(&format!(
-            "Processing {} chunks with size {}",
+            "Processing {} chunks with adaptive sizing from block {} to {}",
             chunks.len(),
-            chunk_size
+            start_block,
+            end_block
         ));
 
-        // Fetch logs with controlled concurrency
+        // Fetch logs with controlled concurrency and adaptive retry
         let semaphore = Arc::new(Semaphore::new(max_concurrent));
 
         let fetch_task = tokio::spawn(async move {
@@ -358,6 +397,8 @@ impl AlloyBlockchainRepository {
                 .map(|(from, to)| {
                     let provider = Arc::clone(&provider);
                     let semaphore = Arc::clone(&semaphore);
+                    let logger = Arc::clone(&logger);
+                    let token_addr = token_address;
                     let tx = log_tx.clone();
                     async move {
                         let _permit = semaphore.acquire().await.map_err(|e| {
@@ -366,12 +407,73 @@ impl AlloyBlockchainRepository {
                             }
                         })?;
 
-                        if let Ok(logs) =
-                            Self::try_fetch_chunk(&provider, token_address, from, to).await
-                        {
-                            if tx.send(logs).await.is_err() {
-                                // Channel closed, stop processing
-                                return Ok::<(), DomainError>(());
+                        // Try with current chunk size, if it fails due to 10k limit, split it
+                        match Self::try_fetch_chunk(&provider, token_addr, from, to).await {
+                            Ok(logs) => {
+                                if !logs.is_empty() {
+                                    logger.debug(&format!(
+                                        "Found {} logs in chunk {} to {}",
+                                        logs.len(),
+                                        from,
+                                        to
+                                    ));
+                                }
+                                if tx.send(logs).await.is_err() {
+                                    return Ok::<(), DomainError>(());
+                                }
+                            }
+                            Err(e) if e.to_string().contains("Chunk too large") => {
+                                // Split chunk into smaller pieces and retry
+                                let mid = from + (to - from) / 2;
+                                logger.debug(&format!(
+                                    "Splitting chunk {} to {} into two: {}-{} and {}-{}",
+                                    from,
+                                    to,
+                                    from,
+                                    mid,
+                                    mid + 1,
+                                    to
+                                ));
+
+                                // Retry first half
+                                if let Ok(logs1) =
+                                    Self::try_fetch_chunk(&provider, token_addr, from, mid).await
+                                {
+                                    if !logs1.is_empty() {
+                                        logger.debug(&format!(
+                                            "Found {} logs in split chunk {} to {}",
+                                            logs1.len(),
+                                            from,
+                                            mid
+                                        ));
+                                    }
+                                    if tx.send(logs1).await.is_err() {
+                                        return Ok::<(), DomainError>(());
+                                    }
+                                }
+
+                                // Retry second half
+                                if let Ok(logs2) =
+                                    Self::try_fetch_chunk(&provider, token_addr, mid + 1, to).await
+                                {
+                                    if !logs2.is_empty() {
+                                        logger.debug(&format!(
+                                            "Found {} logs in split chunk {} to {}",
+                                            logs2.len(),
+                                            mid + 1,
+                                            to
+                                        ));
+                                    }
+                                    if tx.send(logs2).await.is_err() {
+                                        return Ok::<(), DomainError>(());
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                logger.error(&format!(
+                                    "Failed to fetch chunk {} to {}: {}",
+                                    from, to, "Unknown error"
+                                ));
                             }
                         }
                         Ok::<(), DomainError>(())
@@ -381,6 +483,7 @@ impl AlloyBlockchainRepository {
 
             while let Some(result) = stream.next().await {
                 if let Err(e) = result {
+                    logger.error(&format!("Error in chunk processing: {}", e));
                     tracing::warn!("Error in chunk processing: {}", e);
                 }
             }
@@ -408,13 +511,10 @@ impl AlloyBlockchainRepository {
         end_block: u64,
         _logger: Arc<TracingLogger>,
     ) -> Result<BlockTimestamps, DomainError> {
-        // Sample 6 blocks across the range for interpolation
+        // Use fewer samples for better performance - just 3 points for interpolation
         let sample_blocks = [
             start_block,
-            start_block + (end_block - start_block) / 5,
-            start_block + 2 * (end_block - start_block) / 5,
-            start_block + 3 * (end_block - start_block) / 5,
-            start_block + 4 * (end_block - start_block) / 5,
+            start_block + (end_block - start_block) / 2,
             end_block,
         ];
 
