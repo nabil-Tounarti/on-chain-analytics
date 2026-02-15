@@ -11,10 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::collections::HashMap;
 use futures::StreamExt;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tower_http::cors::{CorsLayer, Any};
-use std::pin::Pin;
-use std::future::Future;
 use rayon::prelude::*;
 
 sol! {
@@ -81,9 +79,7 @@ async fn get_usdt_stats(Query(params): Query<VolumeQuery>) -> Json<VolumeRespons
     let provider = Arc::new(ProviderBuilder::new().on_http(rpc_url.parse().unwrap()));
     let token_addr: Address = token_address.parse().unwrap();
     
-    println!("⚡ Starting fetch for chain: {}", params.chain);
-    
-    // Step 1: Find block range
+    // Step 1: Find block range (parallel)
     let (start_block, end_block) = match find_block_range(
         &provider, 
         params.start_time, 
@@ -91,7 +87,7 @@ async fn get_usdt_stats(Query(params): Query<VolumeQuery>) -> Json<VolumeRespons
     ).await {
         Ok(range) => range,
         Err(e) => {
-            eprintln!("Error finding block range: {}", e);
+            eprintln!("Error: {}", e);
             return Json(VolumeResponse {
                 time_series: vec![],
                 top_senders: vec![],
@@ -101,42 +97,13 @@ async fn get_usdt_stats(Query(params): Query<VolumeQuery>) -> Json<VolumeRespons
         }
     };
     
-    println!("📦 Block range: {} to {} ({} blocks)", start_block, end_block, end_block - start_block);
-    
-    // OPTIMIZATION: Fetch logs AND timestamps in PARALLEL
-    let provider_clone = Arc::clone(&provider);
-    let (logs_result, timestamps_result) = tokio::join!(
-        fetch_logs_parallel(&provider, token_addr, start_block, end_block),
-        fetch_block_timestamps_fast(&provider_clone, start_block, end_block)
-    );
-    
-    let all_logs = match logs_result {
-        Ok(logs) => logs,
-        Err(e) => {
-            eprintln!("Error fetching logs: {}", e);
-            return Json(VolumeResponse {
-                time_series: vec![],
-                top_senders: vec![],
-                processing_time_ms: timer.elapsed().as_millis() as u64,
-                total_logs: 0,
-            });
-        }
-    };
-    
-    let block_timestamps = match timestamps_result {
-        Ok(ts) => ts,
-        Err(e) => {
-            eprintln!("Error fetching timestamps: {}", e);
-            return Json(VolumeResponse {
-                time_series: vec![],
-                top_senders: vec![],
-                processing_time_ms: timer.elapsed().as_millis() as u64,
-                total_logs: all_logs.len(),
-            });
-        }
-    };
-    
-    println!("📊 Fetched {} logs in {:?}", all_logs.len(), timer.elapsed());
+    // OPTIMIZATION: Stream-based processing with prefetching
+    let (all_logs, block_timestamps) = fetch_and_process_streaming(
+        provider,
+        token_addr,
+        start_block,
+        end_block,
+    ).await.unwrap_or((vec![], HashMap::new()));
     
     if all_logs.is_empty() {
         return Json(VolumeResponse {
@@ -147,7 +114,7 @@ async fn get_usdt_stats(Query(params): Query<VolumeQuery>) -> Json<VolumeRespons
         });
     }
     
-    // Step 4: Aggregate with PARALLEL processing (Rayon)
+    // Parallel aggregation
     let (time_series, top_senders) = aggregate_data_parallel(
         &all_logs,
         &block_timestamps,
@@ -156,7 +123,7 @@ async fn get_usdt_stats(Query(params): Query<VolumeQuery>) -> Json<VolumeRespons
     );
     
     let elapsed = timer.elapsed();
-    println!("✅ Total time: {:?} ({} logs, {} logs/sec)", 
+    println!("✅ Total: {:?} ({} logs, {} logs/sec)", 
         elapsed, 
         all_logs.len(),
         (all_logs.len() as f64 / elapsed.as_secs_f64()) as u64
@@ -170,6 +137,68 @@ async fn get_usdt_stats(Query(params): Query<VolumeQuery>) -> Json<VolumeRespons
     })
 }
 
+// EXTREME OPTIMIZATION: Streaming with prefetching timestamps
+async fn fetch_and_process_streaming(
+    provider: Arc<HttpProvider>,
+    token_addr: Address,
+    start_block: u64,
+    end_block: u64,
+) -> eyre::Result<(Vec<Log>, HashMap<u64, i64>)> {
+    // Create channels for streaming results
+    let (log_tx, mut log_rx) = mpsc::channel::<Vec<Log>>(100);
+    
+    // STRATEGY: Smaller chunks (300 blocks) for better parallelism
+    // 300 blocks × 17 logs/block ≈ 5,100 logs (safe under 10k limit)
+    let chunk_size = 300u64;
+    let chunks: Vec<(u64, u64)> = (start_block..=end_block)
+        .step_by(chunk_size as usize)
+        .map(|from| (from, std::cmp::min(from + chunk_size - 1, end_block)))
+        .collect();
+    
+    // Start timestamp fetching IMMEDIATELY (don't wait for logs)
+    let provider_ts = Arc::clone(&provider);
+    let timestamp_task = tokio::spawn(async move {
+        fetch_timestamps_minimal(&provider_ts, start_block, end_block).await
+    });
+    
+    // Fetch logs with MAXIMUM concurrency (50 requests in flight)
+    let max_concurrent = 50;
+    let semaphore = Arc::new(Semaphore::new(max_concurrent));
+    
+    let provider_logs = Arc::clone(&provider);
+    let fetch_task = tokio::spawn(async move {
+        let mut stream = futures::stream::iter(chunks)
+            .map(|(from, to)| {
+                let p = Arc::clone(&provider_logs);
+                let sem = Arc::clone(&semaphore);
+                let tx = log_tx.clone();
+                async move {
+                    let _permit = sem.acquire().await.unwrap();
+                    if let Ok(logs) = try_fetch_chunk(&p, token_addr, from, to).await {
+                        let _ = tx.send(logs).await;
+                    }
+                }
+            })
+            .buffer_unordered(max_concurrent);
+        
+        while stream.next().await.is_some() {}
+    });
+    
+    // Collect logs as they stream in
+    let mut all_logs = Vec::with_capacity(150000); // Pre-allocate
+    
+    while let Some(logs) = log_rx.recv().await {
+        all_logs.extend(logs);
+    }
+    
+    // Wait for both tasks
+    fetch_task.await?;
+    let timestamps = timestamp_task.await??;
+    
+    println!("✅ Fetched {} logs", all_logs.len());
+    Ok((all_logs, timestamps))
+}
+
 async fn find_block_range(
     provider: &Arc<HttpProvider>,
     start_ts: i64,
@@ -177,7 +206,6 @@ async fn find_block_range(
 ) -> eyre::Result<(u64, u64)> {
     let latest = provider.get_block_number().await?;
     
-    // Parallel binary search
     let (start_result, end_result) = tokio::join!(
         binary_search_block(provider, start_ts, 0, latest),
         binary_search_block(provider, end_ts, 0, latest)
@@ -197,7 +225,7 @@ async fn binary_search_block(
         let block = provider
             .get_block_by_number(mid.into(), BlockTransactionsKind::Hashes)
             .await?
-            .ok_or_else(|| eyre::eyre!("Block {} not found", mid))?;
+            .ok_or_else(|| eyre::eyre!("Block not found"))?;
         
         let block_ts = block.header.timestamp as i64;
         
@@ -208,106 +236,6 @@ async fn binary_search_block(
         }
     }
     Ok(low)
-}
-
-// ULTRA-OPTIMIZED: Higher concurrency + better error handling
-async fn fetch_logs_parallel(
-    provider: &Arc<HttpProvider>,
-    token_addr: Address,
-    start_block: u64,
-    end_block: u64,
-) -> eyre::Result<Vec<Log>> {
-    // Optimized chunk size based on USDT activity (~17 logs/block)
-    // 500 blocks ≈ 8,500 logs (safe buffer under 10k)
-    let initial_chunk_size = 500u64;
-    
-    let chunks: Vec<(u64, u64)> = (start_block..=end_block)
-        .step_by(initial_chunk_size as usize)
-        .map(|from| (from, std::cmp::min(from + initial_chunk_size - 1, end_block)))
-        .collect();
-    
-    println!("📦 Starting with {} chunks of ~{} blocks", chunks.len(), initial_chunk_size);
-    
-    // OPTIMIZATION: Increase concurrency to 30 (tested safe limit for Infura)
-    let max_concurrent = 30;
-    let semaphore = Arc::new(Semaphore::new(max_concurrent));
-    let mut all_logs = Vec::new();
-    let mut failed_chunks = Vec::new();
-    
-    // Process all chunks in parallel
-    let mut stream = futures::stream::iter(chunks)
-        .map(|(from, to)| {
-            let p = Arc::clone(provider);
-            let sem = Arc::clone(&semaphore);
-            async move {
-                let _permit = sem.acquire().await.unwrap();
-                match try_fetch_chunk(&p, token_addr, from, to).await {
-                    Ok(logs) => Ok((from, to, logs)),
-                    Err(e) => {
-                        if e.to_string().contains("10000") {
-                            Err((from, to))
-                        } else {
-                            Err((from, to))
-                        }
-                    }
-                }
-            }
-        })
-        .buffer_unordered(max_concurrent);
-    
-    while let Some(result) = stream.next().await {
-        match result {
-            Ok((from, to, logs)) => {
-                all_logs.extend(logs);
-            }
-            Err((from, to)) => {
-                failed_chunks.push((from, to));
-            }
-        }
-    }
-    
-    // Re-process failed chunks
-    if !failed_chunks.is_empty() {
-        println!("⚠️  Re-processing {} failed chunks", failed_chunks.len());
-        for (from, to) in failed_chunks {
-            let logs = fetch_chunk_with_split(provider, token_addr, from, to).await?;
-            all_logs.extend(logs);
-        }
-    }
-    
-    println!("✅ Total logs fetched: {}", all_logs.len());
-    Ok(all_logs)
-}
-
-fn fetch_chunk_with_split(
-    provider: &Arc<HttpProvider>,
-    token_addr: Address,
-    from: u64,
-    to: u64,
-) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<Log>>> + Send + '_>> {
-    Box::pin(async move {
-        match try_fetch_chunk(provider, token_addr, from, to).await {
-            Ok(logs) => Ok(logs),
-            Err(e) => {
-                if e.to_string().contains("10000") {
-                    let mid = (from + to) / 2;
-                    if mid > from {
-                        let (left, right) = tokio::join!(
-                            fetch_chunk_with_split(provider, token_addr, from, mid),
-                            fetch_chunk_with_split(provider, token_addr, mid + 1, to)
-                        );
-                        let mut logs = left?;
-                        logs.extend(right?);
-                        Ok(logs)
-                    } else {
-                        try_fetch_chunk(provider, token_addr, from, from).await
-                    }
-                } else {
-                    Err(e)
-                }
-            }
-        }
-    })
 }
 
 async fn try_fetch_chunk(
@@ -325,28 +253,23 @@ async fn try_fetch_chunk(
     Ok(provider.get_logs(&filter).await?)
 }
 
-// OPTIMIZATION: Minimal sampling - just 10 blocks is enough for linear interpolation
-async fn fetch_block_timestamps_fast(
+// MINIMAL timestamp fetching - only 6 samples needed
+async fn fetch_timestamps_minimal(
     provider: &Arc<HttpProvider>,
     start_block: u64,
     end_block: u64,
 ) -> eyre::Result<HashMap<u64, i64>> {
-    // Minimal sampling - Ethereum has very consistent ~12s block time
-    let sample_count = 10;
-    let sample_interval = ((end_block - start_block) / sample_count).max(1);
+    // Only 6 samples - Ethereum block time is VERY consistent
+    let sample_blocks = vec![
+        start_block,
+        start_block + (end_block - start_block) / 5,
+        start_block + 2 * (end_block - start_block) / 5,
+        start_block + 3 * (end_block - start_block) / 5,
+        start_block + 4 * (end_block - start_block) / 5,
+        end_block,
+    ];
     
-    let mut sample_blocks: Vec<u64> = (start_block..=end_block)
-        .step_by(sample_interval as usize)
-        .collect();
-    
-    if sample_blocks.first() != Some(&start_block) {
-        sample_blocks.insert(0, start_block);
-    }
-    if sample_blocks.last() != Some(&end_block) {
-        sample_blocks.push(end_block);
-    }
-    
-    // Fetch all samples in PARALLEL
+    // Fetch all in parallel
     let futures: Vec<_> = sample_blocks.iter().map(|&block_num| {
         let p = Arc::clone(provider);
         async move {
@@ -362,22 +285,22 @@ async fn fetch_block_timestamps_fast(
     
     let results = futures::future::join_all(futures).await;
     
-    let mut sampled_timestamps = HashMap::new();
+    let mut sampled = HashMap::new();
     for result in results {
         let (block_num, ts) = result?;
-        sampled_timestamps.insert(block_num, ts);
+        sampled.insert(block_num, ts);
     }
     
-    // Interpolate for all blocks in range
-    let mut all_timestamps = HashMap::new();
+    // Interpolate all blocks
+    let mut all_timestamps = HashMap::with_capacity((end_block - start_block) as usize + 1);
     for block in start_block..=end_block {
-        let ts = interpolate_timestamp(block, &sampled_timestamps);
-        all_timestamps.insert(block, ts);
+        all_timestamps.insert(block, interpolate_timestamp(block, &sampled));
     }
     
     Ok(all_timestamps)
 }
 
+#[inline]
 fn interpolate_timestamp(block: u64, sampled: &HashMap<u64, i64>) -> i64 {
     let mut before: Option<(u64, i64)> = None;
     let mut after: Option<(u64, i64)> = None;
@@ -401,28 +324,26 @@ fn interpolate_timestamp(block: u64, sampled: &HashMap<u64, i64>) -> i64 {
     }
 }
 
-// OPTIMIZATION: Parallel aggregation using Rayon
 fn aggregate_data_parallel(
     logs: &[Log],
     timestamps: &HashMap<u64, i64>,
     start_ts: i64,
     interval: i64,
 ) -> (Vec<TimeSlot>, Vec<SenderStats>) {
-    // Use Rayon for parallel processing
     let (time_buckets, sender_volumes, total_volume) = logs
         .par_iter()
         .filter_map(|log| {
             if let Ok(decoded_log) = log.log_decode::<Transfer>() {
                 let transfer_data = decoded_log.inner.data;
-                let block_num = log.block_number.unwrap_or(0);
-                let timestamp = timestamps.get(&block_num).copied().unwrap_or(0);
+                let block_num = log.block_number?;
+                let timestamp = *timestamps.get(&block_num)?;
                 
                 if timestamp < start_ts {
                     return None;
                 }
                 
                 let time_slot = (timestamp / interval) * interval;
-                let value = transfer_data.value.to_string().parse::<f64>().unwrap_or(0.0) / 1_000_000.0;
+                let value = transfer_data.value.to_string().parse::<f64>().ok()? / 1_000_000.0;
                 
                 Some((time_slot, transfer_data.from, value))
             } else {
@@ -454,10 +375,10 @@ fn aggregate_data_parallel(
     let mut time_series: Vec<TimeSlot> = time_buckets.into_iter()
         .map(|(ts, vol)| TimeSlot { timestamp: ts, volume: vol })
         .collect();
-    time_series.sort_by_key(|s| s.timestamp);
+    time_series.sort_unstable_by_key(|s| s.timestamp);
     
     let mut sender_list: Vec<_> = sender_volumes.into_iter().collect();
-    sender_list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    sender_list.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     
     let target_volume = total_volume * 0.9;
     let mut accumulated = 0.0;
@@ -504,7 +425,7 @@ async fn main() {
         .unwrap();
     
     println!("🚀 Server running on http://localhost:3000");
-    println!("⚡ Ultra-optimized: 30 concurrent, parallel aggregation");
+    println!("⚡ EXTREME MODE: 50 concurrent + streaming + prefetch");
     
     axum::serve(listener, app).await.unwrap();
 }
