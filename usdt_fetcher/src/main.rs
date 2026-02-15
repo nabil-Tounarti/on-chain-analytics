@@ -5,12 +5,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize tracing for structured logging
     init_tracing();
 
-    // Configure server with optimized settings for performance
+    // Configure server with aggressive optimization settings
     let server_config = ServerConfig {
         host: "0.0.0.0".to_string(),
         port: 3000,
-        max_concurrent_requests: 20, // Increased for parallel processing
-        chunk_size: 100,             // Increased to reduce API calls
+        max_concurrent_requests: 30, // Increased for maximum parallel processing
+        chunk_size: 200,             // Increased to reduce API calls significantly
     };
 
     // Create and run the server

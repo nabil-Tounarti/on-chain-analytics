@@ -41,14 +41,14 @@ export function useVolumeData(initialQuery: Partial<VolumeQuery> = {}) {
     })
 
     try {
-      // Simulate progress updates for better UX during the 3-minute wait
+      // Simulate progress updates for better UX during the ~110 second wait
       const progressSteps = [
         { progress: 10, message: 'Connecting to blockchain...' },
-        { progress: 20, message: 'Finding block range for timestamps...' },
-        { progress: 35, message: 'Fetching transfer events (this may take a while)...' },
-        { progress: 60, message: 'Processing 500K+ transactions...' },
-        { progress: 80, message: 'Calculating volume aggregations...' },
-        { progress: 95, message: 'Finalizing results...' }
+        { progress: 25, message: 'Finding block range for timestamps...' },
+        { progress: 50, message: 'Fetching transfer events (aggressively optimized)...' },
+        { progress: 75, message: 'Processing 508K+ transactions...' },
+        { progress: 90, message: 'Calculating volume aggregations...' },
+        { progress: 98, message: 'Finalizing results...' }
       ]
 
       let currentStep = 0
@@ -62,7 +62,7 @@ export function useVolumeData(initialQuery: Partial<VolumeQuery> = {}) {
           }))
           currentStep++
         }
-      }, 15000) // Update every 15 seconds for longer processing
+      }, 15000) // Update every 15 seconds for ~110 second total
 
       const params = new URLSearchParams({
         start_time: finalQuery.start_time.toString(),
