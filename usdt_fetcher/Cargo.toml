@@ -1,0 +1,12 @@
+[package]
+name = "usdt_fetcher"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+alloy = { version = "0.1", features = ["full"] }
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+chrono = "0.4"
+rayon = "1.10"
+eyre = "0.6"

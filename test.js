@@ -1,88 +1,86 @@
 import { ethers } from "ethers";
 
-const provider = new ethers.JsonRpcProvider("https://mainnet.infura.io/v3/beac65db41a7469f99f1a47c2d493e2f");
+// 1. Force 'staticNetwork' to stop Ethers from asking "what chain is this?" every time
+const provider = new ethers.JsonRpcProvider(
+  "https://ethereum-rpc.publicnode.com",
+  { name: "mainnet", chainId: 1 },
+  { batchMaxCount: 100, staticNetwork: true }
+);
 
 const USDT_ADDRESS = "0xdac17f958d2ee523a2206206994597c13d831ec7";
-const TRANSFER_EVENT_SIG = ethers.id("Transfer(address,address,uint256)");
+const TRANSFER_SIG = ethers.id("Transfer(address,address,uint256)");
 const START_TIMESTAMP = 1763337600;
-const END_TIMESTAMP = 1763424000;
-const INTERVAL = 30 * 60; 
+const INTERVAL = 30 * 60;
 
-async function fetchLogsRecursive(address, eventSig, fromBlock, toBlock) {
-    try {
-        const logs = await provider.getLogs({ address, fromBlock, toBlock, topics: [eventSig] });
-        process.stdout.write(`.`); // Simple progress indicator
-        return logs;
-    } catch (err) {
-        const mid = Math.floor((fromBlock + toBlock) / 2);
-        if (fromBlock === mid) return [];
-        const left = await fetchLogsRecursive(address, eventSig, fromBlock, mid);
-        const right = await fetchLogsRecursive(address, eventSig, mid + 1, toBlock);
-        return left.concat(right);
-    }
-}
+// Limit how many network requests run at the same time (The Sweet Spot)
+const MAX_CONCURRENCY = 8;
 
 async function main() {
-    console.log("🚀 Starting Data Fetch...");
+  const startBlock = 21000000;
+  const endBlock = 21005000;
+  const CHUNK_SIZE = 1000;
 
-    // 1. Get Block Range (Using the numbers from your successful log)
-    const startBlock = 23815180;
-    const endBlock = 23822303;
+  console.time("⏱️ Total Execution Time");
+  console.log("🚀 Launching Parallel Fetchers...");
 
-    // 2. Fetch Logs
-    console.log(`Fetching logs from block ${startBlock} to ${endBlock}...`);
-    const logs = await fetchLogsRecursive(USDT_ADDRESS, TRANSFER_EVENT_SIG, startBlock, endBlock);
-    console.log(`\n✅ Total Logs Found: ${logs.length}`);
+  // Generate the block ranges first
+  const ranges = [];
+  for (let i = startBlock; i <= endBlock; i += CHUNK_SIZE) {
+    ranges.push({ from: i, to: Math.min(i + CHUNK_SIZE - 1, endBlock) });
+  }
 
-    // 3. Map unique blocks to timestamps (The Speed Fix)
-    // We only need timestamps for blocks that actually had transfers
-    const uniqueBlocks = [...new Set(logs.map(l => l.blockNumber))];
-    console.log(`Fetching timestamps for ${uniqueBlocks.length} unique blocks...`);
-    
-    const blockMap = new Map();
-    const batchSize = 50; 
-    
-    for (let i = 0; i < uniqueBlocks.length; i += batchSize) {
-        const batch = uniqueBlocks.slice(i, i + batchSize);
-        const results = await Promise.all(batch.map(bn => provider.getBlock(bn)));
-        results.forEach(b => { if(b) blockMap.set(b.number, b.timestamp); });
-        process.stdout.write(`\rProgress: ${Math.round((i / uniqueBlocks.length) * 100)}%`);
-    }
+  // 2. Parallel Fetching with Concurrency Limit
+  let allLogs = [];
+  const results = [];
 
-    // 4. Aggregate Data
-    console.log("\n📊 Aggregating statistics...");
-    const timeSeries = {};
-    const senders = {};
+  // This utility runs functions in parallel but limits the number of active ones
+  for (let i = 0; i < ranges.length; i += MAX_CONCURRENCY) {
+    const batch = ranges.slice(i, i + MAX_CONCURRENCY).map(range =>
+      provider.getLogs({
+        address: USDT_ADDRESS,
+        topics: [TRANSFER_SIG],
+        fromBlock: range.from,
+        toBlock: range.to
+      })
+    );
+    const chunkResults = await Promise.all(batch);
+    allLogs = allLogs.concat(...chunkResults);
+    process.stdout.write(`\rProgress: ${Math.round((i / ranges.length) * 100)}% | Logs: ${allLogs.length}`);
+  }
 
-    for (const log of logs) {
-        const timestamp = blockMap.get(log.blockNumber);
-        if (!timestamp) continue;
+  console.log(`\n✅ Fetched ${allLogs.length} logs.`);
 
-        const intervalStart = Math.floor((timestamp - START_TIMESTAMP) / INTERVAL) * INTERVAL + START_TIMESTAMP;
-        const value = parseFloat(ethers.formatUnits(log.data, 6));
-        const sender = "0x" + log.topics[1].slice(26);
+  // 3. Fast Interpolation (Fetch start and end block only)
+  const [bStart, bEnd] = await Promise.all([
+    provider.getBlock(startBlock),
+    provider.getBlock(endBlock)
+  ]);
+  const timeMult = (bEnd.timestamp - bStart.timestamp) / (endBlock - startBlock);
 
-        timeSeries[intervalStart] = (timeSeries[intervalStart] || 0) + value;
-        senders[sender] = (senders[sender] || 0) + value;
-    }
+  // 4. Ultra-Fast Aggregation
+  const timeSeries = {};
+  const senders = {};
+  const divisor = 1_000_000; // USDT decimals = 6
 
-    // 5. Final Output
-    const sortedTimeSeries = Object.keys(timeSeries)
-        .sort((a, b) => a - b)
-        .map(ts => ({ time: new Date(ts * 1000).toISOString(), volume: timeSeries[ts] }));
+  for (const log of allLogs) {
+    const estTs = Math.floor(bStart.timestamp + (log.blockNumber - startBlock) * timeMult);
+    const slot = Math.floor((estTs - START_TIMESTAMP) / INTERVAL) * INTERVAL + START_TIMESTAMP;
 
-    console.log("=== TIME SERIES SAMPLE ===");
-    console.table(sortedTimeSeries);
+    // Using BigInt(log.data) is faster than formatUnits in high-volume loops
+    const value = Number(BigInt(log.data)) / divisor;
+    const sender = "0x" + log.topics[1].slice(26);
 
-    const topSenders = Object.entries(senders)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 10);
+    timeSeries[slot] = (timeSeries[slot] || 0) + value;
+    senders[sender] = (senders[sender] || 0) + value;
+  }
 
-    console.log("=== TOP 10 SENDERS ===");
-    console.table(topSenders);
+  // 5. Output
+  console.table(Object.entries(timeSeries).slice(0, 5).map(([t, v]) => ({
+    time: new Date(parseInt(t) * 1000).toISOString(),
+    vol: Math.round(v)
+  })));
+
+  console.timeEnd("⏱️ Total Execution Time");
 }
 
-main().catch(err => {
-    console.error("❌ Fatal Error:", err);
-    process.exit(1);
-});
+main().catch(console.error);
