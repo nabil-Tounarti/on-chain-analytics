@@ -4,8 +4,8 @@ import { VolumeQuery, VolumeResponse, LoadingState, ErrorState, Chain } from '@/
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000'
 
 const DEFAULT_QUERY: VolumeQuery = {
-  start_time: 1763337600, // November 17, 2025 01:00:00 UTC (test requirement)
-  end_time: 1763424000,   // November 18, 2025 01:00:00 UTC
+  start_time: 1730000000, // October 27, 2024 (fast demo)
+  end_time: 1730100000,   // October 28, 2024
   chain: 'ethereum',
   interval: 1800,         // 30 minutes
   percentile: 0.9         // 90th percentile
@@ -41,14 +41,14 @@ export function useVolumeData(initialQuery: Partial<VolumeQuery> = {}) {
     })
 
     try {
-      // Simulate progress updates for better UX during the ~110 second wait
+      // Simulate progress updates for better UX during the ~25 second wait
       const progressSteps = [
         { progress: 10, message: 'Connecting to blockchain...' },
-        { progress: 25, message: 'Finding block range for timestamps...' },
-        { progress: 50, message: 'Fetching transfer events (aggressively optimized)...' },
-        { progress: 75, message: 'Processing 508K+ transactions...' },
-        { progress: 90, message: 'Calculating volume aggregations...' },
-        { progress: 98, message: 'Finalizing results...' }
+        { progress: 30, message: 'Finding block range for timestamps...' },
+        { progress: 60, message: 'Fetching transfer events...' },
+        { progress: 85, message: 'Processing 137K+ transactions...' },
+        { progress: 95, message: 'Calculating volume aggregations...' },
+        { progress: 99, message: 'Finalizing results...' }
       ]
 
       let currentStep = 0
@@ -62,7 +62,7 @@ export function useVolumeData(initialQuery: Partial<VolumeQuery> = {}) {
           }))
           currentStep++
         }
-      }, 15000) // Update every 15 seconds for ~110 second total
+      }, 4000) // Update every 4 seconds for ~25 second total
 
       const params = new URLSearchParams({
         start_time: finalQuery.start_time.toString(),
