@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use crate::domain::entities::Chain;
-use crate::domain::ports::ConfigurationRepository;
 use crate::domain::entities::DomainError;
+use crate::domain::ports::ConfigurationRepository;
 
 /// Configuration repository implementation
 pub struct FileConfigurationRepository {
@@ -45,10 +45,7 @@ impl FileConfigurationRepository {
         }
     }
 
-    pub fn with_performance_settings(
-        max_concurrent_requests: usize,
-        chunk_size: u64,
-    ) -> Self {
+    pub fn with_performance_settings(max_concurrent_requests: usize, chunk_size: u64) -> Self {
         let mut config = Self::new();
         config.max_concurrent_requests = max_concurrent_requests;
         config.chunk_size = chunk_size;

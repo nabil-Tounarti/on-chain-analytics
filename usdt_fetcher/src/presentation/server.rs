@@ -1,11 +1,13 @@
-use axum::{Router, http::Method, routing::get};
+use axum::{http::Method, routing::get, Router};
 use std::sync::Arc;
-use tower_http::cors::{CorsLayer, Any};
+use tower_http::cors::{Any, CorsLayer};
 
-use crate::application::{VolumeAnalysisOrchestrator, VolumeAggregationService};
-use crate::domain::ports::{Logger, ConfigurationRepository};
-use crate::infrastructure::{AlloyBlockchainRepository, FileConfigurationRepository, TracingLogger, SimpleMetrics};
-use crate::presentation::handlers::{VolumeHandler, get_usdt_stats, health_check};
+use crate::application::{VolumeAggregationService, VolumeAnalysisOrchestrator};
+use crate::domain::ports::{ConfigurationRepository, Logger};
+use crate::infrastructure::{
+    AlloyBlockchainRepository, FileConfigurationRepository, SimpleMetrics, TracingLogger,
+};
+use crate::presentation::handlers::{get_usdt_stats, health_check, VolumeHandler};
 
 /// Application server configuration
 pub struct ServerConfig {
@@ -20,7 +22,7 @@ impl Default for ServerConfig {
         Self {
             host: "0.0.0.0".to_string(),
             port: 3000,
-            max_concurrent_requests: 10, // Conservative default
+            max_concurrent_requests: 15, // Infura can handle more
             chunk_size: 300,
         }
     }
@@ -43,12 +45,10 @@ impl UsdtFetcherServer {
         let metrics = Arc::new(SimpleMetrics::new());
 
         // Initialize configuration
-        let config_repo = Arc::new(
-            FileConfigurationRepository::with_performance_settings(
-                self.config.max_concurrent_requests,
-                self.config.chunk_size,
-            )
-        );
+        let config_repo = Arc::new(FileConfigurationRepository::with_performance_settings(
+            self.config.max_concurrent_requests,
+            self.config.chunk_size,
+        ));
 
         // Initialize blockchain repository
         let mut rpc_urls = std::collections::HashMap::new();
@@ -111,8 +111,10 @@ impl UsdtFetcherServer {
         println!("📊 Available endpoints:");
         println!("  GET /api/stats - USDT volume analysis");
         println!("  GET /health - Health check");
-        println!("⚡ Performance settings: {} concurrent requests, {} block chunks",
-            self.config.max_concurrent_requests, self.config.chunk_size);
+        println!(
+            "⚡ Performance settings: {} concurrent requests, {} block chunks",
+            self.config.max_concurrent_requests, self.config.chunk_size
+        );
 
         axum::serve(listener, app).await?;
 
@@ -124,8 +126,7 @@ impl UsdtFetcherServer {
 pub fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_target(false)
         .with_thread_ids(true)
