@@ -1,10 +1,10 @@
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
-use rayon::prelude::*;
 
 use crate::domain::entities::{
-    TransferEvent, TimeSlot, SenderStats, VolumeAnalysis, VolumeByTimeSlot, VolumeBySender,
-    DomainError,
+    DomainError, SenderStats, TimeSlot, TransferEvent, VolumeAnalysis, VolumeBySender,
+    VolumeByTimeSlot,
 };
 use crate::domain::ports::{BlockchainRepository, ConfigurationRepository, Logger, Metrics};
 
@@ -27,11 +27,15 @@ impl VolumeAggregationService {
         percentile_threshold: f64,
     ) -> Result<VolumeAnalysis, DomainError> {
         if interval_seconds <= 0 {
-            return Err(DomainError::InvalidInterval { interval: interval_seconds });
+            return Err(DomainError::InvalidInterval {
+                interval: interval_seconds,
+            });
         }
 
         if !(0.0..=1.0).contains(&percentile_threshold) {
-            return Err(DomainError::InvalidPercentile { threshold: percentile_threshold });
+            return Err(DomainError::InvalidPercentile {
+                threshold: percentile_threshold,
+            });
         }
 
         self.logger.info(&format!(
@@ -40,18 +44,14 @@ impl VolumeAggregationService {
             interval_seconds
         ));
 
-        let (time_buckets, sender_volumes, total_volume) = self
-            .parallel_aggregate_events(events, interval_seconds);
+        let (time_buckets, sender_volumes, total_volume) =
+            self.parallel_aggregate_events(events, interval_seconds);
 
         let time_series = self.create_time_series(time_buckets);
-        let top_senders = self.create_top_senders(sender_volumes, total_volume, percentile_threshold);
+        let top_senders =
+            self.create_top_senders(sender_volumes, total_volume, percentile_threshold);
 
-        let analysis = VolumeAnalysis::new(
-            time_series,
-            top_senders,
-            total_volume,
-            events.len(),
-        );
+        let analysis = VolumeAnalysis::new(time_series, top_senders, total_volume, events.len());
 
         self.logger.info(&format!(
             "Analysis complete: total_volume={}, transfers={}, time_slots={}, top_senders={}",
@@ -132,11 +132,7 @@ impl VolumeAggregationService {
                     0.0
                 };
 
-                top_senders.push(SenderStats::new(
-                    address,
-                    volume,
-                    percentage,
-                ));
+                top_senders.push(SenderStats::new(address, volume, percentage));
                 accumulated += volume;
             } else {
                 others_volume += volume;
@@ -192,7 +188,7 @@ impl VolumeAnalysisOrchestrator {
         percentile_threshold: f64,
     ) -> Result<VolumeAnalysis, DomainError> {
         let start_time = std::time::Instant::now();
-        
+
         self.logger.info(&format!(
             "Starting volume analysis for {:?} from {} to {}",
             chain, time_range.start_time, time_range.end_time
@@ -203,14 +199,14 @@ impl VolumeAnalysisOrchestrator {
 
         // Find block range
         let (start_block, end_block) = tokio::try_join!(
-            self.blockchain_repo.find_block_by_timestamp(chain.clone(), time_range.start_time),
-            self.blockchain_repo.find_block_by_timestamp(chain.clone(), time_range.end_time)
+            self.blockchain_repo
+                .find_block_by_timestamp(chain.clone(), time_range.start_time),
+            self.blockchain_repo
+                .find_block_by_timestamp(chain.clone(), time_range.end_time)
         )?;
 
-        self.logger.debug(&format!(
-            "Block range: {} to {}",
-            start_block, end_block
-        ));
+        self.logger
+            .debug(&format!("Block range: {start_block} to {end_block}"));
 
         // Fetch transfer events
         let events = self
@@ -218,7 +214,8 @@ impl VolumeAnalysisOrchestrator {
             .fetch_transfer_events(chain.clone(), &token_address, start_block, end_block)
             .await?;
 
-        self.logger.info(&format!("Fetched {} transfer events", events.len()));
+        self.logger
+            .info(&format!("Fetched {} transfer events", events.len()));
 
         // Aggregate volume data
         let analysis = self.aggregation_service.aggregate_volume(
@@ -229,13 +226,13 @@ impl VolumeAnalysisOrchestrator {
 
         // Record metrics
         let elapsed = start_time.elapsed();
-        self.metrics.record_processing_time(elapsed.as_millis() as u64);
-        self.metrics.record_api_request("/api/stats", chain.as_str());
+        self.metrics
+            .record_processing_time(elapsed.as_millis() as u64);
+        self.metrics
+            .record_api_request("/api/stats", chain.as_str());
 
-        self.logger.info(&format!(
-            "Volume analysis completed in {:?}",
-            elapsed
-        ));
+        self.logger
+            .info(&format!("Volume analysis completed in {elapsed:?}"));
 
         Ok(analysis)
     }

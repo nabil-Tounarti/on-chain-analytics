@@ -34,6 +34,7 @@ impl Logger for TracingLogger {
 }
 
 /// Simple metrics collector for monitoring
+#[derive(Default)]
 pub struct SimpleMetrics {
     // In a real implementation, this would connect to a metrics system
     // like Prometheus, DataDog, etc.
@@ -41,15 +42,10 @@ pub struct SimpleMetrics {
 
 impl SimpleMetrics {
     pub fn new() -> Self {
-        Self { }
+        Self {}
     }
 }
 
-impl Default for SimpleMetrics {
-    fn default() -> Self {
-        Self { }
-    }
-}
 
 impl crate::domain::ports::Metrics for SimpleMetrics {
     fn record_processing_time(&self, duration_ms: u64) {

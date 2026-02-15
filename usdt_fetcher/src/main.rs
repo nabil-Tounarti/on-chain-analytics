@@ -1,4 +1,4 @@
-use usdt_fetcher::presentation::{UsdtFetcherServer, ServerConfig, init_tracing};
+use usdt_fetcher::presentation::{init_tracing, ServerConfig, UsdtFetcherServer};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -10,14 +10,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         host: "0.0.0.0".to_string(),
         port: 3000,
         max_concurrent_requests: 10, // Conservative to avoid rate limits
-        chunk_size: 300, // 300 blocks per chunk
+        chunk_size: 300,             // 300 blocks per chunk
     };
 
     // Create and run the server
     let server = UsdtFetcherServer::new(server_config);
-    
+
     tracing::info!("Starting USDT Fetcher server with hexagonal architecture");
     tracing::info!("Clean code principles applied: SOLID, DDD, proper error handling");
-    
+
     server.run().await
 }

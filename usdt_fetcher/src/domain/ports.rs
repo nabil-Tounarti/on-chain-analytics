@@ -1,15 +1,18 @@
 use async_trait::async_trait;
-use std::sync::Arc;
 
 use crate::domain::entities::{
-    AnalysisConfig, Chain, TransferEvent, VolumeAnalysis, BlockTimestamps, DomainError,
+    AnalysisConfig, BlockTimestamps, Chain, DomainError, TransferEvent, VolumeAnalysis,
 };
 
 /// Repository port for blockchain data access
 #[async_trait]
 pub trait BlockchainRepository: Send + Sync {
     /// Find the block number that corresponds to a given timestamp
-    async fn find_block_by_timestamp(&self, chain: Chain, timestamp: i64) -> Result<u64, DomainError>;
+    async fn find_block_by_timestamp(
+        &self,
+        chain: Chain,
+        timestamp: i64,
+    ) -> Result<u64, DomainError>;
 
     /// Fetch transfer events within a block range
     async fn fetch_transfer_events(

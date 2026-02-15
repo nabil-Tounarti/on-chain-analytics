@@ -65,7 +65,7 @@ impl ConfigurationRepository for FileConfigurationRepository {
             .get(&chain)
             .cloned()
             .ok_or_else(|| DomainError::UnsupportedChain {
-                chain: format!("No token address configured for {:?}", chain),
+                chain: format!("No token address configured for {chain:?}"),
             })
     }
 
@@ -74,7 +74,7 @@ impl ConfigurationRepository for FileConfigurationRepository {
             .get(&chain)
             .cloned()
             .ok_or_else(|| DomainError::UnsupportedChain {
-                chain: format!("No RPC URL configured for {:?}", chain),
+                chain: format!("No RPC URL configured for {chain:?}"),
             })
     }
 

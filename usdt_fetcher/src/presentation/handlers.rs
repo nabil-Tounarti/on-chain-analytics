@@ -1,9 +1,10 @@
-use axum::{Json, extract::Query, http::StatusCode, response::IntoResponse};
+use axum::{extract::Query, http::StatusCode, response::IntoResponse, Json};
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::application::VolumeAnalysisOrchestrator;
-use crate::domain::entities::{Chain, TimeRange, AnalysisConfig, DomainError};
+use crate::domain::entities::{AnalysisConfig, Chain, TimeRange};
 use crate::domain::ports::Logger;
 use crate::infrastructure::logging::TracingLogger;
 
@@ -93,7 +94,10 @@ pub struct VolumeHandler {
 
 impl VolumeHandler {
     pub fn new(orchestrator: Arc<VolumeAnalysisOrchestrator>, logger: Arc<TracingLogger>) -> Self {
-        Self { orchestrator, logger }
+        Self {
+            orchestrator,
+            logger,
+        }
     }
 
     /// Handle volume analysis requests
@@ -109,18 +113,17 @@ impl VolumeHandler {
         ));
 
         // Validate and parse chain
-        let chain = Chain::from_str(&query.chain).ok_or_else(|| ErrorResponse {
+        let chain = Chain::from_str(&query.chain).map_err(|_| ErrorResponse {
             error: "invalid_chain".to_string(),
             message: format!("Unsupported chain: {}", query.chain),
         })?;
 
         // Validate and create time range
-        let time_range = TimeRange::new(query.start_time, query.end_time).map_err(|e| {
-            ErrorResponse {
+        let time_range =
+            TimeRange::new(query.start_time, query.end_time).map_err(|e| ErrorResponse {
                 error: "invalid_time_range".to_string(),
                 message: e.to_string(),
-            }
-        })?;
+            })?;
 
         // Create analysis configuration
         let config = AnalysisConfig {
@@ -141,7 +144,7 @@ impl VolumeHandler {
             )
             .await
             .map_err(|e| {
-                self.logger.error(&format!("Analysis failed: {}", e));
+                self.logger.error(&format!("Analysis failed: {e}"));
                 ErrorResponse {
                     error: "analysis_failed".to_string(),
                     message: e.to_string(),
@@ -168,8 +171,7 @@ impl VolumeHandler {
 
         self.logger.info(&format!(
             "Successfully processed request: {} events in {}ms",
-            response.total_logs,
-            processing_time
+            response.total_logs, processing_time
         ));
 
         Ok(Json(response))

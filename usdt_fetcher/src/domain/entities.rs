@@ -8,15 +8,19 @@ pub enum Chain {
     Bsc,
 }
 
-impl Chain {
-    pub fn from_str(s: &str) -> Option<Self> {
+impl std::str::FromStr for Chain {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
-            "ethereum" => Some(Chain::Ethereum),
-            "bsc" => Some(Chain::Bsc),
-            _ => None,
+            "ethereum" => Ok(Chain::Ethereum),
+            "bsc" => Ok(Chain::Bsc),
+            _ => Err(format!("Unsupported chain: {s}")),
         }
     }
+}
 
+impl Chain {
     pub fn as_str(&self) -> &'static str {
         match self {
             Chain::Ethereum => "ethereum",
@@ -40,7 +44,10 @@ impl TimeRange {
                 end_time,
             });
         }
-        Ok(Self { start_time, end_time })
+        Ok(Self {
+            start_time,
+            end_time,
+        })
     }
 
     pub fn duration(&self) -> i64 {
@@ -152,9 +159,8 @@ impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
             chain: Chain::Ethereum,
-            time_range: TimeRange::new(1763337600, 1763424000)
-                .expect("Invalid default time range"),
-            interval_seconds: 1800, // 30 minutes
+            time_range: TimeRange::new(1763337600, 1763424000).expect("Invalid default time range"),
+            interval_seconds: 1800,    // 30 minutes
             percentile_threshold: 0.9, // 90th percentile
         }
     }

@@ -1,18 +1,21 @@
+use futures::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
-use futures::StreamExt;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{mpsc, Semaphore};
 
 use alloy::{
     primitives::Address,
     providers::{Provider, ProviderBuilder, RootProvider},
-    rpc::types::{BlockTransactionsKind, eth::{Filter, Log}},
-    transports::http::{Client, Http},
+    rpc::types::{
+        eth::{Filter, Log},
+        BlockTransactionsKind,
+    },
     sol,
     sol_types::SolEvent,
+    transports::http::{Client, Http},
 };
 
-use crate::domain::entities::{Chain, TransferEvent, BlockTimestamps, DomainError};
+use crate::domain::entities::{BlockTimestamps, Chain, DomainError, TransferEvent};
 use crate::domain::ports::{BlockchainRepository, Logger};
 use crate::infrastructure::logging::TracingLogger;
 
@@ -39,12 +42,11 @@ impl AlloyBlockchainRepository {
         let mut providers = HashMap::new();
 
         for (chain, url) in rpc_urls {
-            let provider = ProviderBuilder::new()
-                .on_http(url.parse().map_err(|e| {
-                    DomainError::UnsupportedChain {
-                        chain: format!("Invalid RPC URL for {:?}: {}", chain, e),
-                    }
-                })?);
+            let provider = ProviderBuilder::new().on_http(url.parse().map_err(|e| {
+                DomainError::UnsupportedChain {
+                    chain: format!("Invalid RPC URL for {chain:?}: {e}"),
+                }
+            })?);
             providers.insert(chain, Arc::new(provider));
         }
 
@@ -61,7 +63,7 @@ impl AlloyBlockchainRepository {
             .get(chain)
             .cloned()
             .ok_or_else(|| DomainError::UnsupportedChain {
-                chain: format!("No provider configured for {:?}", chain),
+                chain: format!("No provider configured for {chain:?}"),
             })
     }
 
@@ -97,7 +99,7 @@ impl AlloyBlockchainRepository {
         end_block: u64,
     ) -> Result<BlockTimestamps, DomainError> {
         // Sample 6 blocks across the range for interpolation
-        let sample_blocks = vec![
+        let sample_blocks = [
             start_block,
             start_block + (end_block - start_block) / 5,
             start_block + 2 * (end_block - start_block) / 5,
@@ -107,24 +109,25 @@ impl AlloyBlockchainRepository {
         ];
 
         // Fetch all samples in parallel
-        let futures: Vec<_> = sample_blocks.iter().map(|&block_num| {
-            let provider = Arc::clone(provider);
-            async move {
-                let block = provider
-                    .get_block_by_number(block_num.into(), BlockTransactionsKind::Hashes)
-                    .await
-                    .map_err(|e| {
-                        DomainError::UnsupportedChain {
-                            chain: format!("Failed to fetch block {}: {}", block_num, e),
-                        }
-                    })?
-                    .ok_or_else(|| DomainError::UnsupportedChain {
-                        chain: format!("Block {} not found", block_num),
-                    })?;
+        let futures: Vec<_> = sample_blocks
+            .iter()
+            .map(|&block_num| {
+                let provider = Arc::clone(provider);
+                async move {
+                    let block = provider
+                        .get_block_by_number(block_num.into(), BlockTransactionsKind::Hashes)
+                        .await
+                        .map_err(|e| DomainError::UnsupportedChain {
+                            chain: format!("Failed to fetch block {block_num}: {e}"),
+                        })?
+                        .ok_or_else(|| DomainError::UnsupportedChain {
+                            chain: format!("Block {block_num} not found"),
+                        })?;
 
-                Ok::<_, DomainError>((block_num, block.header.timestamp as i64))
-            }
-        }).collect();
+                    Ok::<_, DomainError>((block_num, block.header.timestamp as i64))
+                }
+            })
+            .collect();
 
         let results = futures::future::try_join_all(futures).await?;
 
@@ -140,79 +143,6 @@ impl AlloyBlockchainRepository {
         }
 
         Ok(all_timestamps)
-    }
-
-    /// Fetch logs in streaming fashion with controlled concurrency
-    async fn fetch_logs_streaming(
-        &self,
-        provider: Arc<RootProvider<Http<Client>>>,
-        token_address: Address,
-        start_block: u64,
-        end_block: u64,
-    ) -> Result<Vec<Log>, DomainError> {
-        let (log_tx, mut log_rx) = mpsc::channel::<Vec<Log>>(100);
-
-        // Create chunks for processing
-        let chunks: Vec<(u64, u64)> = (start_block..=end_block)
-            .step_by(self.chunk_size as usize)
-            .map(|from| (from, std::cmp::min(from + self.chunk_size - 1, end_block)))
-            .collect();
-
-        self.logger.debug(&format!(
-            "Processing {} chunks with size {}",
-            chunks.len(),
-            self.chunk_size
-        ));
-
-        // Fetch logs with controlled concurrency
-        let semaphore = Arc::new(Semaphore::new(self.max_concurrent));
-        let max_concurrent = self.max_concurrent;
-        let chunk_size = self.chunk_size;
-        
-        let fetch_task = tokio::spawn(async move {
-            let mut stream = futures::stream::iter(chunks)
-                .map(|(from, to)| {
-                    let provider = Arc::clone(&provider);
-                    let semaphore = Arc::clone(&semaphore);
-                    let tx = log_tx.clone();
-                    async move {
-                        let _permit = semaphore.acquire().await.map_err(|e| {
-                            DomainError::UnsupportedChain {
-                                chain: format!("Semaphore error: {}", e),
-                            }
-                        })?;
-
-                        if let Ok(logs) = Self::try_fetch_chunk(&provider, token_address, from, to).await {
-                            if tx.send(logs).await.is_err() {
-                                // Channel closed, stop processing
-                                return Ok::<(), DomainError>(());
-                            }
-                        }
-                        Ok::<(), DomainError>(())
-                    }
-                })
-                .buffer_unordered(max_concurrent);
-
-            while let Some(result) = stream.next().await {
-                if let Err(e) = result {
-                    tracing::warn!("Error in chunk processing: {}", e);
-                }
-            }
-        });
-
-        // Collect logs as they stream in
-        let mut all_logs = Vec::with_capacity(150000);
-        while let Some(logs) = log_rx.recv().await {
-            all_logs.extend(logs);
-        }
-
-        fetch_task.await.map_err(|e| {
-            DomainError::UnsupportedChain {
-                chain: format!("Task join error: {}", e),
-            }
-        })?;
-
-        Ok(all_logs)
     }
 
     /// Fetch a single chunk of logs
@@ -232,7 +162,7 @@ impl AlloyBlockchainRepository {
             .get_logs(&filter)
             .await
             .map_err(|e| DomainError::UnsupportedChain {
-                chain: format!("Failed to fetch logs from {} to {}: {}", from, to, e),
+                chain: format!("Failed to fetch logs from {from} to {to}: {e}"),
             })
     }
 }
@@ -245,14 +175,16 @@ impl BlockchainRepository for AlloyBlockchainRepository {
         timestamp: i64,
     ) -> Result<u64, DomainError> {
         let provider = self.get_provider(&chain)?;
-        let latest = provider
-            .get_block_number()
-            .await
-            .map_err(|e| DomainError::UnsupportedChain {
-                chain: format!("Failed to get latest block: {}", e),
-            })?;
+        let latest =
+            provider
+                .get_block_number()
+                .await
+                .map_err(|e| DomainError::UnsupportedChain {
+                    chain: format!("Failed to get latest block: {e}"),
+                })?;
 
-        self.binary_search_block(&provider, timestamp, 0, latest).await
+        self.binary_search_block(&provider, timestamp, 0, latest)
+            .await
     }
 
     async fn fetch_transfer_events(
@@ -263,57 +195,66 @@ impl BlockchainRepository for AlloyBlockchainRepository {
         to_block: u64,
     ) -> Result<Vec<TransferEvent>, DomainError> {
         let provider = self.get_provider(&chain)?;
-        let token_addr: Address = token_address.parse().map_err(|_| {
-            DomainError::UnsupportedChain {
-                chain: format!("Invalid token address: {}", token_address),
-            }
-        })?;
+        let _token_addr: Address =
+            token_address
+                .parse()
+                .map_err(|_| DomainError::UnsupportedChain {
+                    chain: format!("Invalid token address: {token_address}"),
+                })?;
 
         self.logger.info(&format!(
-            "Fetching transfer events for {:?} from block {} to {}",
-            chain, from_block, to_block
+            "Fetching transfer events for {chain:?} from block {from_block} to {to_block}"
         ));
 
         // Fetch logs and timestamps in parallel
         let provider_logs = Arc::clone(&provider);
-        let token_addr_parsed: Address = token_address.parse().map_err(|_| {
-            DomainError::UnsupportedChain {
-                chain: format!("Invalid token address: {}", token_address),
-            }
-        })?;
+        let token_addr_parsed: Address =
+            token_address
+                .parse()
+                .map_err(|_| DomainError::UnsupportedChain {
+                    chain: format!("Invalid token address: {token_address}"),
+                })?;
         let logger_clone = self.logger.clone();
         let max_concurrent = self.max_concurrent;
         let _chunk_size = self.chunk_size;
-        
+
         let logs_task = tokio::spawn(async move {
             Self::fetch_logs_streaming_static(
-                provider_logs, 
-                token_addr_parsed, 
-                from_block, 
+                provider_logs,
+                token_addr_parsed,
+                from_block,
                 to_block,
                 logger_clone,
                 max_concurrent,
                 _chunk_size,
-            ).await
+            )
+            .await
         });
 
         let provider_ts = Arc::clone(&provider);
         let _logger_clone_ts = self.logger.clone();
         let timestamps_task = tokio::spawn(async move {
-            Self::fetch_timestamps_minimal_static(&provider_ts, from_block, to_block, _logger_clone_ts).await
+            Self::fetch_timestamps_minimal_static(
+                &provider_ts,
+                from_block,
+                to_block,
+                _logger_clone_ts,
+            )
+            .await
         });
 
-        let (logs, timestamps) = tokio::try_join!(logs_task, timestamps_task)
-            .map_err(|e| DomainError::UnsupportedChain {
-                chain: format!("Failed to join tasks: {}", e),
-            })?;
+        let (logs, timestamps) = tokio::try_join!(logs_task, timestamps_task).map_err(|e| {
+            DomainError::UnsupportedChain {
+                chain: format!("Failed to join tasks: {e}"),
+            }
+        })?;
 
         let logs = logs.map_err(|e| DomainError::UnsupportedChain {
-            chain: format!("Failed to fetch logs: {}", e),
+            chain: format!("Failed to fetch logs: {e}"),
         })?;
 
         let timestamps = timestamps.map_err(|e| DomainError::UnsupportedChain {
-            chain: format!("Failed to fetch timestamps: {}", e),
+            chain: format!("Failed to fetch timestamps: {e}"),
         })?;
 
         // Convert logs to transfer events
@@ -321,23 +262,25 @@ impl BlockchainRepository for AlloyBlockchainRepository {
         for log in logs {
             if let Ok(decoded_log) = log.log_decode::<Transfer>() {
                 let transfer_data = decoded_log.inner.data;
-                let block_num = log.block_number.ok_or_else(|| {
-                    DomainError::UnsupportedChain {
+                let block_num = log
+                    .block_number
+                    .ok_or_else(|| DomainError::UnsupportedChain {
                         chain: "Log missing block number".to_string(),
-                    }
-                })?;
+                    })?;
 
-                let timestamp = *timestamps.get(&block_num).ok_or_else(|| {
-                    DomainError::UnsupportedChain {
-                        chain: format!("Timestamp not found for block {}", block_num),
-                    }
-                })?;
+                let timestamp =
+                    *timestamps
+                        .get(&block_num)
+                        .ok_or_else(|| DomainError::UnsupportedChain {
+                            chain: format!("Timestamp not found for block {block_num}"),
+                        })?;
 
-                let amount = transfer_data.value.to_string().parse::<f64>()
-                    .map_err(|_| {
-                        DomainError::UnsupportedChain {
-                            chain: "Failed to parse transfer amount".to_string(),
-                        }
+                let amount = transfer_data
+                    .value
+                    .to_string()
+                    .parse::<f64>()
+                    .map_err(|_| DomainError::UnsupportedChain {
+                        chain: "Failed to parse transfer amount".to_string(),
                     })?
                     / 1_000_000.0; // USDT has 6 decimals
 
@@ -353,7 +296,10 @@ impl BlockchainRepository for AlloyBlockchainRepository {
             }
         }
 
-        self.logger.info(&format!("Converted {} logs to transfer events", events.len()));
+        self.logger.info(&format!(
+            "Converted {} logs to transfer events",
+            events.len()
+        ));
         Ok(events)
     }
 
@@ -364,7 +310,8 @@ impl BlockchainRepository for AlloyBlockchainRepository {
         to_block: u64,
     ) -> Result<BlockTimestamps, DomainError> {
         let provider = self.get_provider(&chain)?;
-        self.fetch_timestamps_minimal(&provider, from_block, to_block).await
+        self.fetch_timestamps_minimal(&provider, from_block, to_block)
+            .await
     }
 
     async fn get_latest_block_number(&self, chain: Chain) -> Result<u64, DomainError> {
@@ -373,7 +320,7 @@ impl BlockchainRepository for AlloyBlockchainRepository {
             .get_block_number()
             .await
             .map_err(|e| DomainError::UnsupportedChain {
-                chain: format!("Failed to get latest block number: {}", e),
+                chain: format!("Failed to get latest block number: {e}"),
             })
     }
 }
@@ -405,7 +352,7 @@ impl AlloyBlockchainRepository {
 
         // Fetch logs with controlled concurrency
         let semaphore = Arc::new(Semaphore::new(max_concurrent));
-        
+
         let fetch_task = tokio::spawn(async move {
             let mut stream = futures::stream::iter(chunks)
                 .map(|(from, to)| {
@@ -415,15 +362,16 @@ impl AlloyBlockchainRepository {
                     async move {
                         let _permit = semaphore.acquire().await.map_err(|e| {
                             DomainError::UnsupportedChain {
-                                chain: format!("Semaphore error: {}", e),
+                                chain: format!("Semaphore error: {e}"),
                             }
                         })?;
 
-                        if let Ok(logs) = Self::try_fetch_chunk(&provider, token_address, from, to).await {
+                        if let Ok(logs) =
+                            Self::try_fetch_chunk(&provider, token_address, from, to).await
+                        {
                             if tx.send(logs).await.is_err() {
                                 // Channel closed, stop processing
                                 return Ok::<(), DomainError>(());
-                                
                             }
                         }
                         Ok::<(), DomainError>(())
@@ -444,11 +392,11 @@ impl AlloyBlockchainRepository {
             all_logs.extend(logs);
         }
 
-        fetch_task.await.map_err(|e| {
-            DomainError::UnsupportedChain {
-                chain: format!("Task join error: {}", e),
-            }
-        })?;
+        fetch_task
+            .await
+            .map_err(|e| DomainError::UnsupportedChain {
+                chain: format!("Task join error: {e}"),
+            })?;
 
         Ok(all_logs)
     }
@@ -461,7 +409,7 @@ impl AlloyBlockchainRepository {
         _logger: Arc<TracingLogger>,
     ) -> Result<BlockTimestamps, DomainError> {
         // Sample 6 blocks across the range for interpolation
-        let sample_blocks = vec![
+        let sample_blocks = [
             start_block,
             start_block + (end_block - start_block) / 5,
             start_block + 2 * (end_block - start_block) / 5,
@@ -471,24 +419,25 @@ impl AlloyBlockchainRepository {
         ];
 
         // Fetch all samples in parallel
-        let futures: Vec<_> = sample_blocks.iter().map(|&block_num| {
-            let provider = Arc::clone(provider);
-            async move {
-                let block = provider
-                    .get_block_by_number(block_num.into(), BlockTransactionsKind::Hashes)
-                    .await
-                    .map_err(|e| {
-                        DomainError::UnsupportedChain {
-                            chain: format!("Failed to fetch block {}: {}", block_num, e),
-                        }
-                    })?
-                    .ok_or_else(|| DomainError::UnsupportedChain {
-                        chain: format!("Block {} not found", block_num),
-                    })?;
+        let futures: Vec<_> = sample_blocks
+            .iter()
+            .map(|&block_num| {
+                let provider = Arc::clone(provider);
+                async move {
+                    let block = provider
+                        .get_block_by_number(block_num.into(), BlockTransactionsKind::Hashes)
+                        .await
+                        .map_err(|e| DomainError::UnsupportedChain {
+                            chain: format!("Failed to fetch block {block_num}: {e}"),
+                        })?
+                        .ok_or_else(|| DomainError::UnsupportedChain {
+                            chain: format!("Block {block_num} not found"),
+                        })?;
 
-                Ok::<_, DomainError>((block_num, block.header.timestamp as i64))
-            }
-        }).collect();
+                    Ok::<_, DomainError>((block_num, block.header.timestamp as i64))
+                }
+            })
+            .collect();
 
         let results = futures::future::try_join_all(futures).await?;
 
@@ -544,10 +493,10 @@ impl AlloyBlockchainRepository {
                 .get_block_by_number(mid.into(), BlockTransactionsKind::Hashes)
                 .await
                 .map_err(|e| DomainError::UnsupportedChain {
-                    chain: format!("Failed to get block {}: {}", mid, e),
+                    chain: format!("Failed to get block {mid}: {e}"),
                 })?
                 .ok_or_else(|| DomainError::UnsupportedChain {
-                    chain: format!("Block {} not found", mid),
+                    chain: format!("Block {mid} not found"),
                 })?;
 
             let block_ts = block.header.timestamp as i64;

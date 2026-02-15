@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::application::{VolumeAggregationService, VolumeAnalysisOrchestrator};
-use crate::domain::ports::{ConfigurationRepository, Logger};
+use crate::domain::ports::ConfigurationRepository;
 use crate::infrastructure::{
     AlloyBlockchainRepository, FileConfigurationRepository, SimpleMetrics, TracingLogger,
 };
@@ -107,7 +107,7 @@ impl UsdtFetcherServer {
         let addr = format!("{}:{}", self.config.host, self.config.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
 
-        println!("🚀 Server running on http://{}", addr);
+        println!("🚀 Server running on http://{addr}");
         println!("📊 Available endpoints:");
         println!("  GET /api/stats - USDT volume analysis");
         println!("  GET /health - Health check");
