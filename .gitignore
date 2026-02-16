@@ -1,12 +1,87 @@
-# Builds
-out/
-dist/
+########################################
+# Global
+########################################
 
-# Private files
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Env files
 .env
+.env.*
+!.env.example
 
-# Cache
-cache/
+########################################
+# Rust (backend-rust)
+########################################
 
-# Dependencies
-node_modules/
+# Compiled output
+/backend-rust/target/
+**/target/
+
+# Rust analyzer / IDE
+**/*.rs.bk
+
+# Cargo
+# Keep Cargo.lock for binaries (you ARE building a backend service)
+# So DO NOT ignore Cargo.lock in backend-rust
+
+########################################
+# Node Backend (backend)
+########################################
+
+/backend/node_modules/
+/backend/dist/
+/backend/build/
+/backend/coverage/
+
+########################################
+# React Frontend (frontend)
+########################################
+
+/frontend/node_modules/
+/frontend/dist/
+/frontend/build/
+/frontend/.vite/
+/frontend/coverage/
+
+########################################
+# TypeScript
+########################################
+
+*.tsbuildinfo
+
+########################################
+# IDEs
+########################################
+
+# VSCode
+.vscode/
+
+# JetBrains
+.idea/
+
+########################################
+# Testing
+########################################
+
+coverage/
+.nyc_output/
+
+########################################
+# Misc
+########################################
+
+*.swp
+*.swo
+*.tmp
+*.bak
