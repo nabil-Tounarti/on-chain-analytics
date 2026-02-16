@@ -66,11 +66,11 @@ const CustomLabel = ({ cx, cy, midAngle, innerRadius, outerRadius, percent }: an
   if (percent < 0.05) return null // Don't show label for small slices
 
   return (
-    <text 
-      x={x} 
-      y={y} 
-      fill="white" 
-      textAnchor={x > cx ? 'start' : 'end'} 
+    <text
+      x={x}
+      y={y}
+      fill="white"
+      textAnchor={x > cx ? 'start' : 'end'}
       dominantBaseline="central"
       className="text-xs font-medium"
     >
@@ -79,10 +79,32 @@ const CustomLabel = ({ cx, cy, midAngle, innerRadius, outerRadius, percent }: an
   )
 }
 
-export const TopSendersPieChart: React.FC<PieChartProps> = ({ 
-  data, 
+const CustomLegend = ({ payload }: any) => {
+  return (
+    <div className="flex flex-wrap gap-2 justify-center max-w-full">
+      {payload.map((entry: any, index: number) => (
+        <div
+          key={index}
+          className="flex items-center space-x-1 text-xs max-w-[120px] truncate"
+          title={entry.value}
+        >
+          <div
+            className="w-3 h-3 rounded-sm flex-shrink-0"
+            style={{ backgroundColor: entry.color }}
+          />
+          <span className="truncate">
+            {entry.value}
+          </span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+export const TopSendersPieChart: React.FC<PieChartProps> = ({
+  data,
   isLoading = false,
-  className 
+  className
 }) => {
   const chartData = data.map((item, index) => ({
     ...item,
@@ -164,17 +186,15 @@ export const TopSendersPieChart: React.FC<PieChartProps> = ({
                   ))}
                 </Pie>
                 <Tooltip content={<CustomTooltip />} />
-                <Legend 
-                  verticalAlign="bottom" 
-                  height={36}
-                  formatter={(value, entry: any) => (
-                    <span className="text-xs">{value}</span>
-                  )}
+                <Legend
+                  content={<CustomLegend />}
+                  verticalAlign="bottom"
+                  height={60}
                 />
               </PieChart>
             </ResponsiveContainer>
           </div>
-          
+
           {/* Top Senders List */}
           <div className="mt-6 space-y-2">
             <h4 className="text-sm font-medium text-muted-foreground">Top Senders Details</h4>
@@ -188,7 +208,7 @@ export const TopSendersPieChart: React.FC<PieChartProps> = ({
                   className="flex items-center justify-between text-xs p-2 rounded bg-muted/50"
                 >
                   <div className="flex items-center space-x-2">
-                    <div 
+                    <div
                       className="w-3 h-3 rounded-full"
                       style={{ backgroundColor: COLORS[index % COLORS.length] }}
                     />
